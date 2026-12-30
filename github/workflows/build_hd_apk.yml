@@ -1,0 +1,2237 @@
+name: Build HD APK (Local-Free)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'Jenis APK (debug cepat atau release)'
+        required: true
+        default: 'debug'
+        type: choice
+        options:
+          - debug
+          - release
+      all_abis:
+        description: 'Compile semua ABI (arm64-v8a, armeabi-v7a, x86_64). False = hanya arm64-v8a (lebih cepat)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '21'
+
+      - name: Setup Flutter stable
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Setup Go from go.mod
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'android/wa-native/go.mod'
+          cache: true
+          cache-dependency-path: 'android/wa-native/go.sum'
+
+      - name: Ensure Android NDK 29 and CMake 3.22.1
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+            "$SDKMANAGER" "ndk;29.0.14206865" "cmake;3.22.1" > /dev/null
+          fi
+          echo "SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+
+      - name: Create API keys stub
+        run: |
+          python3 - <<'PY'
+          import os
+          path = "lib/src/api_keys.dart"
+          if not os.path.exists(path):
+              os.makedirs(os.path.dirname(path), exist_ok=True)
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write('String fontsKey = "";\n')
+          PY
+
+      - name: Apply HD >1MB / >10s & Delivery Patches
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def replace_exact(path_str: str, old: str, new: str) -> None:
+              p = Path(path_str)
+              text = p.read_text(encoding="utf-8")
+              if old not in text:
+                  raise RuntimeError(f"Pattern not found in {path_str}:\n{old[:240]}")
+              p.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+          # 1. message.go: set PTT=false, IsAnimated=true, pass StreamingSidecar
+          Path("android/wa-native/message.go").write_text(r'''package main
+
+          import (
+          	"bytes"
+          	"time"
+
+          	"go.mau.fi/whatsmeow"
+          	"go.mau.fi/whatsmeow/proto/waE2E"
+          	"google.golang.org/protobuf/proto"
+          )
+
+          func detectAudioMime(data []byte) string {
+          	if len(data) >= 4 && bytes.Equal(data[:4], []byte("OggS")) {
+          		return "audio/ogg; codecs=opus"
+          	}
+          	if len(data) >= 8 && bytes.Equal(data[4:8], []byte("ftyp")) {
+          		return "audio/mp4"
+          	}
+          	return "audio/ogg; codecs=opus"
+          }
+
+          func buildSoundStickerMessage(
+          	stickerUp whatsmeow.UploadResponse,
+          	audioUp whatsmeow.UploadResponse,
+          	seconds uint32,
+          	side uint32,
+          	audioMime string,
+          ) *waE2E.Message {
+          	if seconds == 0 {
+          		seconds = 1
+          	}
+          	if side == 0 {
+          		side = 512
+          	}
+          	if audioMime == "" {
+          		audioMime = "audio/ogg; codecs=opus"
+          	}
+          	ts := time.Now().Unix()
+          	audioMsg := &waE2E.AudioMessage{
+          		URL:               proto.String(audioUp.URL),
+          		DirectPath:        proto.String(audioUp.DirectPath),
+          		MediaKey:          audioUp.MediaKey,
+          		FileSHA256:        audioUp.FileSHA256,
+          		FileEncSHA256:     audioUp.FileEncSHA256,
+          		FileLength:        proto.Uint64(audioUp.FileLength),
+          		Mimetype:          proto.String(audioMime),
+          		Seconds:           proto.Uint32(seconds),
+          		PTT:               proto.Bool(false),
+          		MediaKeyTimestamp: proto.Int64(ts),
+          	}
+          	if len(audioUp.StreamingSidecar) > 0 {
+          		audioMsg.StreamingSidecar = audioUp.StreamingSidecar
+          	}
+          	stickerMsg := &waE2E.StickerMessage{
+          		URL:               proto.String(stickerUp.URL),
+          		DirectPath:        proto.String(stickerUp.DirectPath),
+          		MediaKey:          stickerUp.MediaKey,
+          		FileSHA256:        stickerUp.FileSHA256,
+          		FileEncSHA256:     stickerUp.FileEncSHA256,
+          		FileLength:        proto.Uint64(stickerUp.FileLength),
+          		Mimetype:          proto.String("image/webp"),
+          		Width:             proto.Uint32(side),
+          		Height:            proto.Uint32(side),
+          		IsAnimated:        proto.Bool(true),
+          		MediaKeyTimestamp: proto.Int64(ts),
+          		Audio: &waE2E.StickerMessage_AudioMessage{
+          			AudioMessage: audioMsg,
+          		},
+          	}
+          	return &waE2E.Message{
+          		AudioStickerMessage: &waE2E.FutureProofMessage{
+          			Message: &waE2E.Message{
+          				StickerMessage: stickerMsg,
+          			},
+          		},
+          	}
+          }
+
+          func buildPlainStickerMessage(
+          	stickerUp whatsmeow.UploadResponse,
+          	side uint32,
+          	isAnimated bool,
+          ) *waE2E.Message {
+          	if side == 0 {
+          		side = 512
+          	}
+          	ts := time.Now().Unix()
+          	return &waE2E.Message{
+          		StickerMessage: &waE2E.StickerMessage{
+          			URL:               proto.String(stickerUp.URL),
+          			DirectPath:        proto.String(stickerUp.DirectPath),
+          			MediaKey:          stickerUp.MediaKey,
+          			FileSHA256:        stickerUp.FileSHA256,
+          			FileEncSHA256:     stickerUp.FileEncSHA256,
+          			FileLength:        proto.Uint64(stickerUp.FileLength),
+          			Mimetype:          proto.String("image/webp"),
+          			Width:             proto.Uint32(side),
+          			Height:            proto.Uint32(side),
+          			IsAnimated:        proto.Bool(isAnimated),
+          			MediaKeyTimestamp: proto.Int64(ts),
+          		},
+          	}
+          }
+          '''.replace("\n          ", "\n").lstrip(), encoding="utf-8")
+
+          # 2. main.go: HD 5 MB limit, normalize ID phone, check conn/registered, list contacts
+          replace_exact(
+              "android/wa-native/main.go",
+              '\t"regexp"\n',
+              '\t"regexp"\n\t"sort"\n',
+          )
+          replace_exact(
+              "android/wa-native/main.go",
+              "const maxMediaBytes = 1_000_000",
+              """const (
+          	defaultMaxMediaBytes = 1_000_000
+          	hardMaxMediaBytes    = 5_000_000
+          )
+
+          type contactItem struct {
+          	Jid          string `json:"jid"`
+          	Phone        string `json:"phone"`
+          	Name         string `json:"name"`
+          	PushName     string `json:"pushName,omitempty"`
+          	FullName     string `json:"fullName,omitempty"`
+          	BusinessName string `json:"businessName,omitempty"`
+          }
+
+          func normalizePhoneDigits(raw string) string {
+          	digits := nonDigitsRe.ReplaceAllString(raw, "")
+          	if strings.HasPrefix(digits, "00") && len(digits) > 4 {
+          		digits = digits[2:]
+          	}
+          	if strings.HasPrefix(digits, "0") && len(digits) >= 8 {
+          		digits = "62" + digits[1:]
+          	}
+          	return digits
+          }
+
+          func effectiveMaxBytes(requested C.int) int {
+          	n := int(requested)
+          	if n <= 0 {
+          		return hardMaxMediaBytes
+          	}
+          	if n < defaultMaxMediaBytes {
+          		return defaultMaxMediaBytes
+          	}
+          	if n > hardMaxMediaBytes {
+          		return hardMaxMediaBytes
+          	}
+          	return n
+          }""".replace("\n          ", "\n"),
+          )
+          replace_exact(
+              "android/wa-native/main.go",
+              """//export WaPairPhone
+          func WaPairPhone(phone *C.char) *C.char {
+          	digits := nonDigitsRe.ReplaceAllString(C.GoString(phone), "")
+          	if len(digits) < 7 {
+          		return errJson("Ingresá tu número con código de país (ej: 5491112345678)")
+          	}
+          	if strings.HasPrefix(digits, "0") {
+          		return errJson("Escribí el código de país sin 0 inicial (ej: 54911...)")
+          	}""".replace("\n          ", "\n"),
+              """//export WaCheckConnection
+          func WaCheckConnection() *C.char {
+          	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+          	defer cancel()
+          	mu.Lock()
+          	cli, err := openOrGetClientLocked()
+          	if err != nil {
+          		lastError = err.Error()
+          		mu.Unlock()
+          		return errJson(err.Error())
+          	}
+          	hasSession := cli.Store != nil && cli.Store.ID != nil
+          	mu.Unlock()
+          	if !hasSession {
+          		mu.Lock()
+          		st := currentStatusLocked()
+          		mu.Unlock()
+          		return toCJson(st)
+          	}
+          	if _, err := ensureConnected(ctx); err != nil {
+          		mu.Lock()
+          		lastError = err.Error()
+          		st := currentStatusLocked()
+          		mu.Unlock()
+          		return toCJson(map[string]any{
+          			"ok":        false,
+          			"state":     st.State,
+          			"loggedIn":  st.LoggedIn,
+          			"connected": st.Connected,
+          			"jid":       st.Jid,
+          			"phone":     st.Phone,
+          			"lastError": err.Error(),
+          			"error":     err.Error(),
+          		})
+          	}
+          	mu.Lock()
+          	lastError = ""
+          	stateStr = "connected"
+          	st := currentStatusLocked()
+          	mu.Unlock()
+          	return toCJson(st)
+          }
+
+          //export WaCheckRegistered
+          func WaCheckRegistered(phone *C.char) *C.char {
+          	digits := normalizePhoneDigits(C.GoString(phone))
+          	if len(digits) < 8 {
+          		return errJson("Nomor tujuan terlalu pendek. Gunakan 08..., +62 8..., atau 628...")
+          	}
+          	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+          	defer cancel()
+          	cli, err := ensureConnected(ctx)
+          	if err != nil {
+          		return errJson(err.Error())
+          	}
+          	res, err := cli.IsOnWhatsApp(ctx, []string{"+" + digits})
+          	if err != nil {
+          		return errJson(fmt.Sprintf("Gagal mengecek nomor di WhatsApp: %v", err))
+          	}
+          	if len(res) == 0 {
+          		return toCJson(map[string]any{"ok": true, "registered": false, "phone": digits, "jid": "", "query": "+" + digits})
+          	}
+          	first := res[0]
+          	jid := ""
+          	phoneOut := digits
+          	if first.IsIn {
+          		nonAD := first.JID.ToNonAD()
+          		jid = nonAD.String()
+          		if nonAD.User != "" {
+          			phoneOut = nonAD.User
+          		}
+          	}
+          	return toCJson(map[string]any{"ok": true, "registered": first.IsIn, "phone": phoneOut, "jid": jid, "query": first.Query})
+          }
+
+          //export WaListContacts
+          func WaListContacts(query *C.char) *C.char {
+          	q := strings.ToLower(strings.TrimSpace(C.GoString(query)))
+          	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+          	defer cancel()
+          	mu.Lock()
+          	cli, err := openOrGetClientLocked()
+          	if err != nil {
+          		mu.Unlock()
+          		return errJson(err.Error())
+          	}
+          	if cli.Store == nil || cli.Store.ID == nil || cli.Store.Contacts == nil {
+          		mu.Unlock()
+          		return errJson("Belum ada akun WhatsApp yang ditautkan")
+          	}
+          	ownUser := cli.Store.ID.ToNonAD().User
+          	mu.Unlock()
+          	rawContacts, err := cli.Store.Contacts.GetAllContacts(ctx)
+          	if err != nil {
+          		return errJson(fmt.Sprintf("Gagal membaca kontak WhatsApp: %v", err))
+          	}
+          	items := make([]contactItem, 0, len(rawContacts))
+          	seen := make(map[string]bool, len(rawContacts))
+          	for jid, info := range rawContacts {
+          		nonAD := jid.ToNonAD()
+          		if nonAD.Server != types.DefaultUserServer || nonAD.User == "" || nonAD.User == ownUser {
+          			continue
+          		}
+          		key := nonAD.String()
+          		if seen[key] {
+          			continue
+          		}
+          		seen[key] = true
+          		display := strings.TrimSpace(info.FullName)
+          		if display == "" { display = strings.TrimSpace(info.FirstName) }
+          		if display == "" { display = strings.TrimSpace(info.BusinessName) }
+          		if display == "" { display = strings.TrimSpace(info.PushName) }
+          		if display == "" { display = "+" + nonAD.User }
+          		if q != "" {
+          			hay := strings.ToLower(display + " " + info.FullName + " " + info.FirstName + " " + info.PushName + " " + info.BusinessName + " " + nonAD.User)
+          			if !strings.Contains(hay, q) { continue }
+          		}
+          		items = append(items, contactItem{
+          			Jid: key, Phone: nonAD.User, Name: display,
+          			PushName: info.PushName, FullName: info.FullName, BusinessName: info.BusinessName,
+          		})
+          	}
+          	sort.Slice(items, func(i, j int) bool {
+          		ni, nj := strings.ToLower(items[i].Name), strings.ToLower(items[j].Name)
+          		if ni != nj { return ni < nj }
+          		return items[i].Phone < items[j].Phone
+          	})
+          	if len(items) > 300 { items = items[:300] }
+          	return toCJson(map[string]any{"ok": true, "contacts": items, "count": len(items)})
+          }
+
+          //export WaPairPhone
+          func WaPairPhone(phone *C.char) *C.char {
+          	digits := normalizePhoneDigits(C.GoString(phone))
+          	if len(digits) < 8 {
+          		return errJson("Masukkan nomor WhatsApp lengkap (contoh: 081234567890 atau 6281234567890)")
+          	}""".replace("\n          ", "\n"),
+          )
+          replace_exact(
+              "android/wa-native/main.go",
+              """func resolveTargetJID(cli *whatsmeow.Client, targetPhone string) types.JID {
+          	digits := nonDigitsRe.ReplaceAllString(targetPhone, "")
+          	if digits == "" {
+          		return cli.Store.ID.ToNonAD()
+          	}
+          	return types.NewJID(digits, types.DefaultUserServer)
+          }
+
+          //export WaSendSoundSticker
+          func WaSendSoundSticker(
+          	webpPath *C.char,
+          	oggPath *C.char,
+          	seconds C.int,
+          	side C.int,
+          	waveformJson *C.char,
+          	targetPhone *C.char,
+          ) *C.char {
+          	webpBytes, err := os.ReadFile(C.GoString(webpPath))
+          	if err != nil {
+          		return errJson(fmt.Sprintf("No se pudo leer el sticker WebP: %v", err))
+          	}
+          	oggBytes, err := os.ReadFile(C.GoString(oggPath))
+          	if err != nil {
+          		return errJson(fmt.Sprintf("No se pudo leer el audio: %v", err))
+          	}
+          	if len(webpBytes) > maxMediaBytes {
+          		return errJson(fmt.Sprintf("El sticker supera 1 MB (%d KB)", len(webpBytes)/1000))
+          	}
+          	if len(oggBytes) > maxMediaBytes {
+          		return errJson(fmt.Sprintf("El audio supera 1 MB (%d KB)", len(oggBytes)/1000))
+          	}
+
+          	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+          	defer cancel()
+
+          	cli, err := ensureConnected(ctx)
+          	if err != nil {
+          		return errJson(err.Error())
+          	}
+
+          	audioUp, err := cli.Upload(ctx, oggBytes, whatsmeow.MediaAudio)
+          	if err != nil {
+          		return errJson(fmt.Sprintf("Error subiendo audio: %v", err))
+          	}
+          	stickerUp, err := cli.Upload(ctx, webpBytes, whatsmeow.MediaImage)
+          	if err != nil {
+          		return errJson(fmt.Sprintf("Error subiendo sticker: %v", err))
+          	}
+
+          	sec := uint32(1)
+          	if int(seconds) > 1 {
+          		sec = uint32(seconds)
+          	}
+          	sidePx := uint32(512)
+          	if int(side) >= 64 {
+          		sidePx = uint32(side)
+          	}
+          	_ = C.GoString(waveformJson)
+          	audioMime := detectAudioMime(oggBytes)
+
+          	msg := buildSoundStickerMessage(stickerUp, audioUp, sec, sidePx, audioMime)
+          	target := resolveTargetJID(cli, C.GoString(targetPhone))
+          	resp, err := cli.SendMessage(ctx, target, msg)
+          	if err != nil {
+          		return errJson(fmt.Sprintf("Error enviando sticker con sonido: %v", err))
+          	}
+
+          	return toCJson(map[string]any{
+          		"ok":        true,
+          		"messageId": resp.ID,
+          		"target":    target.String(),
+          	})
+          }
+
+          //export WaSendPlainSticker
+          func WaSendPlainSticker(
+          	webpPath *C.char,
+          	side C.int,
+          	isAnimated C.int,
+          	targetPhone *C.char,
+          ) *C.char {
+          	webpBytes, err := os.ReadFile(C.GoString(webpPath))
+          	if err != nil {
+          		return errJson(fmt.Sprintf("No se pudo leer el sticker WebP: %v", err))
+          	}
+          	if len(webpBytes) > maxMediaBytes {
+          		return errJson(fmt.Sprintf("El sticker supera 1 MB (%d KB)", len(webpBytes)/1000))
+          	}
+
+          	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+          	defer cancel()
+
+          	cli, err := ensureConnected(ctx)
+          	if err != nil {
+          		return errJson(err.Error())
+          	}
+
+          	stickerUp, err := cli.Upload(ctx, webpBytes, whatsmeow.MediaImage)
+          	if err != nil {
+          		return errJson(fmt.Sprintf("Error subiendo sticker: %v", err))
+          	}
+          	sidePx := uint32(512)
+          	if int(side) >= 64 {
+          		sidePx = uint32(side)
+          	}
+          	msg := buildPlainStickerMessage(stickerUp, sidePx, int(isAnimated) != 0)
+          	target := resolveTargetJID(cli, C.GoString(targetPhone))
+          	resp, err := cli.SendMessage(ctx, target, msg)
+          	if err != nil {
+          		return errJson(fmt.Sprintf("Error enviando sticker: %v", err))
+          	}
+          	return toCJson(map[string]any{
+          		"ok":        true,
+          		"messageId": resp.ID,
+          		"target":    target.String(),
+          	})
+          }""".replace("\n          ", "\n"),
+              """func resolveTargetJID(cli *whatsmeow.Client, targetPhone string) (types.JID, error) {
+          	trimmed := strings.TrimSpace(targetPhone)
+          	if trimmed == "" {
+          		return cli.Store.ID.ToNonAD(), nil
+          	}
+          	if strings.Contains(trimmed, "@") {
+          		parsed, err := types.ParseJID(trimmed)
+          		if err != nil {
+          			return types.JID{}, fmt.Errorf("JID tujuan tidak valid: %s", trimmed)
+          		}
+          		return parsed.ToNonAD(), nil
+          	}
+          	digits := normalizePhoneDigits(trimmed)
+          	if len(digits) < 8 {
+          		return types.JID{}, fmt.Errorf("nomor tujuan tidak valid: %s", trimmed)
+          	}
+          	return types.NewJID(digits, types.DefaultUserServer), nil
+          }
+
+          //export WaSendSoundSticker
+          func WaSendSoundSticker(
+          	webpPath *C.char,
+          	oggPath *C.char,
+          	seconds C.int,
+          	side C.int,
+          	waveformJson *C.char,
+          	targetPhone *C.char,
+          	maxBytes C.int,
+          ) *C.char {
+          	limit := effectiveMaxBytes(maxBytes)
+          	webpBytes, err := os.ReadFile(C.GoString(webpPath))
+          	if err != nil {
+          		return errJson(fmt.Sprintf("No se pudo leer el sticker WebP: %v", err))
+          	}
+          	oggBytes, err := os.ReadFile(C.GoString(oggPath))
+          	if err != nil {
+          		return errJson(fmt.Sprintf("No se pudo leer el audio: %v", err))
+          	}
+          	if len(webpBytes) > maxMediaBytes {
+          		return errJson(fmt.Sprintf("El sticker supera 1 MB (%d KB)", len(webpBytes)/1000))
+          	}
+          	if len(oggBytes) > maxMediaBytes {
+          		return errJson(fmt.Sprintf("El audio supera 1 MB (%d KB)", len(oggBytes)/1000))
+          	}
+
+          	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+          	defer cancel()
+
+          	cli, err := ensureConnected(ctx)
+          	if err != nil {
+          		return errJson(err.Error())
+          	}
+
+          	audioUp, err := cli.Upload(ctx, oggBytes, whatsmeow.MediaAudio)
+          	if err != nil {
+          		return errJson(fmt.Sprintf("Error subiendo audio: %v", err))
+          	}
+          	stickerUp, err := cli.Upload(ctx, webpBytes, whatsmeow.MediaImage)
+          	if err != nil {
+          		return errJson(fmt.Sprintf("Error subiendo sticker: %v", err))
+          	}
+
+          	sec := uint32(1)
+          	if int(seconds) > 1 {
+          		sec = uint32(seconds)
+          	}
+          	sidePx := uint32(512)
+          	if int(side) >= 64 {
+          		sidePx = uint32(side)
+          	}
+          	_ = C.GoString(waveformJson)
+          	audioMime := detectAudioMime(oggBytes)
+
+          	msg := buildSoundStickerMessage(stickerUp, audioUp, sec, sidePx, audioMime)
+          	target := resolveTargetJID(cli, C.GoString(targetPhone))
+          	resp, err := cli.SendMessage(ctx, target, msg)
+          	if err != nil {
+          		return errJson(fmt.Sprintf("Error enviando sticker con sonido: %v", err))
+          	}
+
+          	return toCJson(map[string]any{
+          		"ok":        true,
+          		"messageId": resp.ID,
+          		"target":    target.String(),
+          	})
+          }
+
+          //export WaSendPlainSticker
+          func WaSendPlainSticker(
+          	webpPath *C.char,
+          	side C.int,
+          	isAnimated C.int,
+          	targetPhone *C.char,
+          ) *C.char {
+          	webpBytes, err := os.ReadFile(C.GoString(webpPath))
+          	if err != nil {
+          		return errJson(fmt.Sprintf("No se pudo leer el sticker WebP: %v", err))
+          	}
+          	if len(webpBytes) > maxMediaBytes {
+          		return errJson(fmt.Sprintf("El sticker supera 1 MB (%d KB)", len(webpBytes)/1000))
+          	}
+
+          	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+          	defer cancel()
+
+          	cli, err := ensureConnected(ctx)
+          	if err != nil {
+          		return errJson(err.Error())
+          	}
+
+          	stickerUp, err := cli.Upload(ctx, webpBytes, whatsmeow.MediaImage)
+          	if err != nil {
+          		return errJson(fmt.Sprintf("Error subiendo sticker: %v", err))
+          	}
+          	sidePx := uint32(512)
+          	if int(side) >= 64 {
+          		sidePx = uint32(side)
+          	}
+          	msg := buildPlainStickerMessage(stickerUp, sidePx, int(isAnimated) != 0)
+          	target := resolveTargetJID(cli, C.GoString(targetPhone))
+          	resp, err := cli.SendMessage(ctx, target, msg)
+          	if err != nil {
+          		return errJson(fmt.Sprintf("Error enviando sticker: %v", err))
+          	}
+          	return toCJson(map[string]any{
+          		"ok":        true,
+          		"messageId": resp.ID,
+          		"target":    target.String(),
+          	})
+          }""".replace("\n          ", "\n"),
+              """func resolveTargetJID(cli *whatsmeow.Client, targetPhone string) (types.JID, error) {
+          	trimmed := strings.TrimSpace(targetPhone)
+          	if trimmed == "" {
+          		return cli.Store.ID.ToNonAD(), nil
+          	}
+          	if strings.Contains(trimmed, "@") {
+          		parsed, err := types.ParseJID(trimmed)
+          		if err != nil {
+          			return types.JID{}, fmt.Errorf("JID tujuan tidak valid: %s", trimmed)
+          		}
+          		return parsed.ToNonAD(), nil
+          	}
+          	digits := normalizePhoneDigits(trimmed)
+          	if len(digits) < 8 {
+          		return types.JID{}, fmt.Errorf("nomor tujuan tidak valid: %s", trimmed)
+          	}
+          	return types.NewJID(digits, types.DefaultUserServer), nil
+          }
+
+          //export WaSendSoundSticker
+          func WaSendSoundSticker(
+          	webpPath *C.char,
+          	oggPath *C.char,
+          	seconds C.int,
+          	side C.int,
+          	waveformJson *C.char,
+          	targetPhone *C.char,
+          	maxBytes C.int,
+          ) *C.char {
+          	limit := effectiveMaxBytes(maxBytes)
+          	webpBytes, err := os.ReadFile(C.GoString(webpPath))
+          	if err != nil {
+          		return errJson(fmt.Sprintf("Gagal membaca file WebP: %v", err))
+          	}
+          	oggBytes, err := os.ReadFile(C.GoString(oggPath))
+          	if err != nil {
+          		return errJson(fmt.Sprintf("Gagal membaca file audio: %v", err))
+          	}
+          	if len(webpBytes) == 0 || len(oggBytes) == 0 {
+          		return errJson("File sticker atau audio kosong.")
+          	}
+          	if len(webpBytes) > limit {
+          		return errJson(fmt.Sprintf("Sticker WebP melebihi batas %d KB (%d KB)", limit/1000, len(webpBytes)/1000))
+          	}
+          	if len(oggBytes) > limit {
+          		return errJson(fmt.Sprintf("Audio melebihi batas %d KB (%d KB)", limit/1000, len(oggBytes)/1000))
+          	}
+          	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+          	defer cancel()
+          	cli, err := ensureConnected(ctx)
+          	if err != nil {
+          		return errJson(err.Error())
+          	}
+          	target, err := resolveTargetJID(cli, C.GoString(targetPhone))
+          	if err != nil {
+          		return errJson(err.Error())
+          	}
+          	audioUp, err := cli.Upload(ctx, oggBytes, whatsmeow.MediaAudio)
+          	if err != nil {
+          		return errJson(fmt.Sprintf("Gagal mengunggah audio: %v", err))
+          	}
+          	stickerUp, err := cli.Upload(ctx, webpBytes, whatsmeow.MediaImage)
+          	if err != nil {
+          		return errJson(fmt.Sprintf("Gagal mengunggah sticker WebP: %v", err))
+          	}
+          	sec := uint32(1)
+          	if int(seconds) > 1 { sec = uint32(seconds) }
+          	sidePx := uint32(512)
+          	if int(side) >= 64 { sidePx = uint32(side) }
+          	_ = C.GoString(waveformJson)
+          	audioMime := detectAudioMime(oggBytes)
+          	msg := buildSoundStickerMessage(stickerUp, audioUp, sec, sidePx, audioMime)
+          	resp, err := cli.SendMessage(ctx, target, msg)
+          	if err != nil {
+          		return errJson(fmt.Sprintf("Gagal mengirim stiker bersuara: %v", err))
+          	}
+          	return toCJson(map[string]any{
+          		"ok": true, "messageId": resp.ID, "target": target.String(),
+          		"webpBytes": len(webpBytes), "audioBytes": len(oggBytes),
+          		"audioMime": audioMime, "hasSidecar": len(audioUp.StreamingSidecar) > 0, "seconds": sec,
+          	})
+          }
+                 //export WaSendPlainSticker
+          func WaSendPlainSticker(
+          	webpPath *C.char,
+          	side C.int,
+          	isAnimated C.int,
+          	targetPhone *C.char,
+          	maxBytes C.int,
+          ) *C.char {
+          	limit := effectiveMaxBytes(maxBytes)
+          	webpBytes, err := os.ReadFile(C.GoString(webpPath))
+          	if err != nil {
+          		return errJson(fmt.Sprintf("Gagal membaca file WebP: %v", err))
+          	}
+          	if len(webpBytes) == 0 {
+          		return errJson("File sticker kosong.")
+          	}
+          	if len(webpBytes) > limit {
+          		return errJson(fmt.Sprintf("Sticker WebP melebihi batas %d KB (%d KB)", limit/1000, len(webpBytes)/1000))
+          	}
+          	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+          	defer cancel()
+          	cli, err := ensureConnected(ctx)
+          	if err != nil {
+          		return errJson(err.Error())
+          	}
+          	target, err := resolveTargetJID(cli, C.GoString(targetPhone))
+          	if err != nil {
+          		return errJson(err.Error())
+          	}
+          	stickerUp, err := cli.Upload(ctx, webpBytes, whatsmeow.MediaImage)
+          	if err != nil {
+          		return errJson(fmt.Sprintf("Gagal mengunggah sticker WebP: %v", err))
+          	}
+          	sidePx := uint32(512)
+          	if int(side) >= 64 { sidePx = uint32(side) }
+          	msg := buildPlainStickerMessage(stickerUp, sidePx, int(isAnimated) != 0)
+          	resp, err := cli.SendMessage(ctx, target, msg)
+          	if err != nil {
+          		return errJson(fmt.Sprintf("Gagal mengirim stiker: %v", err))
+          	}
+          	return toCJson(map[string]any{"ok": true, "messageId": resp.ID, "target": target.String(), "webpBytes": len(webpBytes)})
+          }""".replace("\n          ", "\n"),
+          )
+
+          # 3. wa_native_jni.cpp
+          Path("android/app/src/main/cpp/wa_native_jni.cpp").write_text(r'''#include <jni.h>
+          #include <dlfcn.h>
+          #include <mutex>
+          #include <string>
+
+          namespace {
+
+          using FnInit = char* (*)(const char* dbPath);
+          using FnGetStatus = char* (*)();
+          using FnCheckConnection = char* (*)();
+          using FnPairPhone = char* (*)(const char* phone);
+          using FnCheckRegistered = char* (*)(const char* phone);
+          using FnListContacts = char* (*)(const char* query);
+          using FnSendSoundSticker = char* (*)(
+              const char* webpPath, const char* oggPath, int seconds, int side,
+              const char* waveformJson, const char* targetPhone, int maxBytes
+          );
+          using FnSendPlainSticker = char* (*)(
+              const char* webpPath, int side, int isAnimated, const char* targetPhone, int maxBytes
+          );
+          using FnLogout = char* (*)();
+          using FnFreeString = void (*)(char* ptr);
+
+          struct WaSymbols {
+              void* handle = nullptr;
+              FnInit init = nullptr;
+              FnGetStatus getStatus = nullptr;
+              FnCheckConnection checkConnection = nullptr;
+              FnPairPhone pairPhone = nullptr;
+              FnCheckRegistered checkRegistered = nullptr;
+              FnListContacts listContacts = nullptr;
+              FnSendSoundSticker sendSoundSticker = nullptr;
+              FnSendPlainSticker sendPlainSticker = nullptr;
+              FnLogout logout = nullptr;
+              FnFreeString freeString = nullptr;
+              bool loaded = false;
+              std::string loadError;
+          };
+
+          WaSymbols gWa;
+          std::mutex gWaMutex;
+
+          std::string escapeJson(const std::string& input) {
+              std::string out;
+              out.reserve(input.size() + 8);
+              for (char ch : input) {
+                  switch (ch) {
+                      case '\"': out += "\\\""; break;
+                      case '\\': out += "\\\\"; break;
+                      case '\n': out += "\\n"; break;
+                      case '\r': out += "\\r"; break;
+                      case '\t': out += "\\t"; break;
+                      default: out.push_back(ch); break;
+                  }
+              }
+              return out;
+          }
+          bool ensureWaLoaded() {
+              std::lock_guard<std::mutex> lock(gWaMutex);
+              if (gWa.loaded) return true;
+              gWa.handle = dlopen("libwa_native.so", RTLD_NOW | RTLD_GLOBAL);
+              if (!gWa.handle) {
+                  const char* err = dlerror();
+                  gWa.loadError = err ? err : "dlopen(libwa_native.so) failed";
+                  return false;
+              }
+              gWa.init = reinterpret_cast<FnInit>(dlsym(gWa.handle, "WaInit"));
+              gWa.getStatus = reinterpret_cast<FnGetStatus>(dlsym(gWa.handle, "WaGetStatus"));
+              gWa.checkConnection = reinterpret_cast<FnCheckConnection>(dlsym(gWa.handle, "WaCheckConnection"));
+              gWa.pairPhone = reinterpret_cast<FnPairPhone>(dlsym(gWa.handle, "WaPairPhone"));
+              gWa.checkRegistered = reinterpret_cast<FnCheckRegistered>(dlsym(gWa.handle, "WaCheckRegistered"));
+              gWa.listContacts = reinterpret_cast<FnListContacts>(dlsym(gWa.handle, "WaListContacts"));
+              gWa.sendSoundSticker = reinterpret_cast<FnSendSoundSticker>(dlsym(gWa.handle, "WaSendSoundSticker"));
+              gWa.sendPlainSticker = reinterpret_cast<FnSendPlainSticker>(dlsym(gWa.handle, "WaSendPlainSticker"));
+              gWa.logout = reinterpret_cast<FnLogout>(dlsym(gWa.handle, "WaLogout"));
+              gWa.freeString = reinterpret_cast<FnFreeString>(dlsym(gWa.handle, "WaFreeString"));
+              if (!gWa.init || !gWa.getStatus || !gWa.checkConnection || !gWa.pairPhone ||
+                  !gWa.checkRegistered || !gWa.listContacts || !gWa.sendSoundSticker ||
+                  !gWa.sendPlainSticker || !gWa.logout || !gWa.freeString) {
+                  gWa.loadError = "Missing exported symbol in libwa_native.so";
+                  return false;
+              }
+              gWa.loaded = true;
+              return true;
+          }
+
+          jstring consumeGoString(JNIEnv* env, char* raw) {
+              if (!raw) return env->NewStringUTF("{\"ok\":false,\"error\":\"null native response\"}");
+              jstring res = env->NewStringUTF(raw);
+              if (gWa.freeString) gWa.freeString(raw);
+              return res;
+          }
+
+          jstring loadErrorJson(JNIEnv* env) {
+              std::string msg = "{\"ok\":false,\"error\":\"" + escapeJson(gWa.loadError) + "\"}";
+              return env->NewStringUTF(msg.c_str());
+          }
+
+          std::string toStdString(JNIEnv* env, jstring s) {
+              if (!s) return "";
+              const char* c = env->GetStringUTFChars(s, nullptr);
+              if (!c) return "";
+              std::string out(c);
+              env->ReleaseStringUTFChars(s, c);
+              return out;
+          }
+
+          } // namespace
+
+          extern "C" {
+          JNIEXPORT jstring JNICALL Java_de_loicezt_stickers_whatsapp_WaNativeClient_nativeInit(JNIEnv* env, jobject, jstring dbPath) {
+              if (!ensureWaLoaded()) return loadErrorJson(env);
+              return consumeGoString(env, gWa.init(toStdString(env, dbPath).c_str()));
+          }
+          JNIEXPORT jstring JNICALL Java_de_loicezt_stickers_whatsapp_WaNativeClient_nativeGetStatus(JNIEnv* env, jobject) {
+              if (!ensureWaLoaded()) return loadErrorJson(env);
+              return consumeGoString(env, gWa.getStatus());
+          }
+          JNIEXPORT jstring JNICALL Java_de_loicezt_stickers_whatsapp_WaNativeClient_nativeCheckConnection(JNIEnv* env, jobject) {
+              if (!ensureWaLoaded()) return loadErrorJson(env);
+              return consumeGoString(env, gWa.checkConnection());
+          }
+          JNIEXPORT jstring JNICALL Java_de_loicezt_stickers_whatsapp_WaNativeClient_nativePairPhone(JNIEnv* env, jobject, jstring phone) {
+              if (!ensureWaLoaded()) return loadErrorJson(env);
+              return consumeGoString(env, gWa.pairPhone(toStdString(env, phone).c_str()));
+          }
+          JNIEXPORT jstring JNICALL Java_de_loicezt_stickers_whatsapp_WaNativeClient_nativeCheckRegistered(JNIEnv* env, jobject, jstring phone) {
+              if (!ensureWaLoaded()) return loadErrorJson(env);
+              return consumeGoString(env, gWa.checkRegistered(toStdString(env, phone).c_str()));
+          }
+          JNIEXPORT jstring JNICALL Java_de_loicezt_stickers_whatsapp_WaNativeClient_nativeListContacts(JNIEnv* env, jobject, jstring query) {
+              if (!ensureWaLoaded()) return loadErrorJson(env);
+              return consumeGoString(env, gWa.listContacts(toStdString(env, query).c_str()));
+          }
+          JNIEXPORT jstring JNICALL Java_de_loicezt_stickers_whatsapp_WaNativeClient_nativeSendSoundSticker(
+              JNIEnv* env, jobject, jstring webpPath, jstring oggPath, jint seconds, jint side,
+              jstring waveformJson, jstring targetPhone, jint maxBytes
+          ) {
+              if (!ensureWaLoaded()) return loadErrorJson(env);
+              std::string webp = toStdString(env, webpPath);
+              std::string ogg = toStdString(env, oggPath);
+              std::string wf = toStdString(env, waveformJson);
+              std::string target = toStdString(env, targetPhone);
+              return consumeGoString(env, gWa.sendSoundSticker(webp.c_str(), ogg.c_str(), seconds, side, wf.c_str(), target.c_str(), maxBytes));
+          }
+          JNIEXPORT jstring JNICALL Java_de_loicezt_stickers_whatsapp_WaNativeClient_nativeSendPlainSticker(
+              JNIEnv* env, jobject, jstring webpPath, jint side, jint isAnimated, jstring targetPhone, jint maxBytes
+          ) {
+              if (!ensureWaLoaded()) return loadErrorJson(env);
+              std::string webp = toStdString(env, webpPath);
+              std::string target = toStdString(env, targetPhone);
+              return consumeGoString(env, gWa.sendPlainSticker(webp.c_str(), side, isAnimated, target.c_str(), maxBytes));
+          }
+          JNIEXPORT jstring JNICALL Java_de_loicezt_stickers_whatsapp_WaNativeClient_nativeLogout(JNIEnv* env, jobject) {
+              if (!ensureWaLoaded()) return loadErrorJson(env);
+              return consumeGoString(env, gWa.logout());
+          }
+          } // extern "C"
+          '''.replace("\n          ", "\n").lstrip(), encoding="utf-8")
+
+          # 4. WaNativeClient.kt
+          Path("android/app/src/main/kotlin/de/loicezt/stickers/whatsapp/WaNativeClient.kt").write_text(r'''package de.loicezt.stickers.whatsapp
+
+          import android.content.Context
+          import de.loicezt.stickers.audio.AudioEngine
+          import de.loicezt.stickers.audio.OggOpusWriter
+          import de.loicezt.stickers.video.LibWebP
+          import de.loicezt.stickers.video.WebpExifHelper
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.File
+          import java.util.UUID
+          import kotlin.math.max
+          import kotlin.math.min
+          import kotlin.math.roundToInt
+
+          object WaNativeClient {
+              const val DEFAULT_MAX_MEDIA_BYTES = 1_000_000
+              const val HD_MAX_MEDIA_BYTES = 5_000_000
+
+              init {
+                  System.loadLibrary("wa_native")
+                  System.loadLibrary("stickers")
+              }
+
+              @Volatile private var initialized = false
+
+              private external fun nativeInit(dbPath: String): String
+              private external fun nativeGetStatus(): String
+              private external fun nativeCheckConnection(): String
+              private external fun nativePairPhone(phone: String): String
+              private external fun nativeCheckRegistered(phone: String): String
+              private external fun nativeListContacts(query: String): String
+              private external fun nativeSendSoundSticker(
+                  webpPath: String, oggPath: String, seconds: Int, side: Int,
+                  waveformJson: String, targetPhone: String, maxBytes: Int
+              ): String
+              private external fun nativeSendPlainSticker(
+                  webpPath: String, side: Int, isAnimated: Int, targetPhone: String, maxBytes: Int
+              ): String
+              private external fun nativeLogout(): String
+
+              fun normalizePhoneDigits(raw: String): String {
+                  var digits = raw.filter { it in '0'..'9' }
+                  if (digits.startsWith("00") && digits.length > 4) digits = digits.substring(2)
+                  if (digits.startsWith("0") && digits.length >= 8) digits = "62" + digits.substring(1)
+                  return digits
+              }
+
+              private fun jsonToKotlin(value: Any?): Any? = when (value) {
+                  null, JSONObject.NULL -> null
+                  is JSONObject -> {
+                      val map = HashMap<String, Any?>()
+                      val keys = value.keys()
+                      while (keys.hasNext()) {
+                          val k = keys.next()
+                          map[k] = jsonToKotlin(value.get(k))
+                      }
+                      map
+                  }
+                  is JSONArray -> List(value.length()) { i -> jsonToKotlin(value.get(i)) }
+                  else -> value
+          }
+          @Suppress("UNCHECKED_CAST")
+              private fun parseJsonMap(raw: String): Map<String, Any?> =
+                  jsonToKotlin(JSONObject(raw)) as Map<String, Any?>
+
+              private fun isCleanOggWithinLimit(file: File, limitBytes: Int): Boolean {
+                  if (!file.exists()) return false
+                  val len = file.length()
+                  if (len !in 96L..limitBytes.toLong()) return false
+                  val head = ByteArray(min(len.toInt(), 512))
+                  file.inputStream().use { it.read(head) }
+                  return OggOpusWriter.isCleanStickersAppOgg(head)
+              }
+
+              @Synchronized
+              fun ensureInitialized(context: Context): Map<String, Any?> {
+                  val dbFile = File(context.applicationContext.filesDir, "wa_native.db")
+                  val res = parseJsonMap(nativeInit(dbFile.absolutePath))
+                  if (res["ok"] == true || res.containsKey("state")) initialized = true
+                  return res
+              }
+
+              fun getStatus(context: Context): Map<String, Any?> {
+                  if (!initialized) ensureInitialized(context)
+                  val status = parseJsonMap(nativeGetStatus())
+                  if (status["loggedIn"] == true) WaPairingService.stop(context.applicationContext)
+                  return status
+              }
+
+              fun checkConnection(context: Context): Map<String, Any?> {
+                  if (!initialized) ensureInitialized(context)
+                  val status = parseJsonMap(nativeCheckConnection())
+                  if (status["loggedIn"] == true) WaPairingService.stop(context.applicationContext)
+                  return status
+              }
+
+              fun pairPhone(context: Context, phone: String): Map<String, Any?> {
+                  val appCtx = context.applicationContext
+                  if (!initialized) ensureInitialized(appCtx)
+                  val normalized = normalizePhoneDigits(phone)
+                  if (normalized.length < 8) {
+                      return mapOf("ok" to false, "error" to "Masukkan nomor lengkap (contoh: 081234567890 atau 6281234567890).")
+                  }
+                  WaPairingService.start(appCtx)
+                  val res = parseJsonMap(nativePairPhone(normalized))
+                  val code = res["code"] as? String
+                  if (res["ok"] == true && !code.isNullOrBlank()) {
+                      WaPairingService.start(appCtx, code)
+                  } else if (res["alreadyLoggedIn"] == true || res["ok"] != true) {
+                      WaPairingService.stop(appCtx)
+                  }
+                  return res
+              }
+
+              fun checkRegistered(context: Context, phone: String): Map<String, Any?> {
+                  val appCtx = context.applicationContext
+                  if (!initialized) ensureInitialized(appCtx)
+                  val normalized = normalizePhoneDigits(phone)
+                  if (normalized.length < 8) {
+                      return mapOf("ok" to false, "error" to "Nomor tidak valid. Gunakan 08..., +62 8..., atau 628...")
+                  }
+                  return parseJsonMap(nativeCheckRegistered(normalized))
+              }
+
+              fun listContacts(context: Context, query: String = ""): Map<String, Any?> {
+                  val appCtx = context.applicationContext
+                  if (!initialized) ensureInitialized(appCtx)
+                  return parseJsonMap(nativeListContacts(query.trim()))
+              }
+
+              fun logout(context: Context): Map<String, Any?> {
+                  val appCtx = context.applicationContext
+                  WaPairingService.stop(appCtx)
+                  if (!initialized) ensureInitialized(appCtx)
+                  return parseJsonMap(nativeLogout())
+              }
+
+              fun sendSoundSticker(
+                  context: Context,
+                  stickerFile: File,
+                  audioFile: File,
+                  audioDurationMs: Int,
+                  waveform: List<Int>?,
+                  packName: String,
+                  publisher: String,
+                  emojis: List<String>,
+                  targetPhone: String = "",
+                  hdMode: Boolean = true,
+                  maxBytes: Int = if (hdMode) HD_MAX_MEDIA_BYTES else DEFAULT_MAX_MEDIA_BYTES
+              ): Map<String, Any?> {
+                  val appCtx = context.applicationContext
+                  if (!initialized) ensureInitialized(appCtx)
+                  if (!stickerFile.exists() || !audioFile.exists()) {
+                      return mapOf("ok" to false, "error" to "File sticker WebP atau audio tidak ditemukan.")
+                  }
+                  val limitBytes = maxBytes.coerceIn(DEFAULT_MAX_MEDIA_BYTES, HD_MAX_MEDIA_BYTES)
+                  val tempAudioBase = File(appCtx.cacheDir, "wa_aud_${UUID.randomUUID()}")
+                  val readyAudioFile = if (isCleanOggWithinLimit(audioFile, limitBytes)) {
+                      audioFile
+                  } else {
+                      AudioEngine.ensureCleanWhatsAppAudio(audioFile, tempAudioBase, limitBytes.toLong())
+                  }
+                  val tmpFile = File(appCtx.cacheDir, "wa_snd_${UUID.randomUUID()}.webp")
+                  try {
+                      val audioBytes = readyAudioFile.readBytes()
+                      if (audioBytes.size > limitBytes) {
+                          return mapOf("ok" to false, "error" to "Audio (${audioBytes.size / 1000} KB) melebihi batas ${limitBytes / 1000} KB.")
+                      }
+                      val soundSha = WebpExifHelper.sha256Base64(audioBytes)
+                      val exif = WebpExifHelper.buildWhatsAppExif(
+                          packName = packName,
+                          publisher = publisher,
+                          emojis = emojis.ifEmpty { listOf("🔊") },
+                          soundSha256 = soundSha
+                      )
+                      val taggedWebp = WebpExifHelper.retagWebp(
+                          webpBytes = stickerFile.readBytes(),
+                          exif = exif,
+                          forceAnimatedForSound = true,
+                          durationMs = audioDurationMs.coerceAtLeast(1000)
+                      )
+                      if (taggedWebp.size > limitBytes) {
+                          return mapOf("ok" to false, "error" to "Sticker WebP (${taggedWebp.size / 1000} KB) melebihi batas ${limitBytes / 1000} KB.")
+          }
+          val side = LibWebP().nativeGetInfo(taggedWebp)?.getOrNull(0) ?: 512
+                      val seconds = max(1, (audioDurationMs / 1000.0).roundToInt())
+                      val wfJson = if (!waveform.isNullOrEmpty()) JSONArray(waveform).toString() else ""
+                      tmpFile.writeBytes(taggedWebp)
+                      val cleanTarget = if (targetPhone.contains("@")) targetPhone.trim() else normalizePhoneDigits(targetPhone)
+                      return parseJsonMap(nativeSendSoundSticker(tmpFile.absolutePath, readyAudioFile.absolutePath, seconds, side, wfJson, cleanTarget, limitBytes))
+                  } finally {
+                      try { if (tmpFile.exists()) tmpFile.delete() } catch (_: Exception) {}
+                      if (readyAudioFile.absolutePath != audioFile.absolutePath) {
+                          try { if (readyAudioFile.exists()) readyAudioFile.delete() } catch (_: Exception) {}
+                      }
+                  }
+              }
+
+              fun sendPlainSticker(
+                  context: Context,
+                  stickerFile: File,
+                  packName: String,
+                  publisher: String,
+                  emojis: List<String>,
+                  targetPhone: String = "",
+                  hdMode: Boolean = true,
+                  maxBytes: Int = if (hdMode) HD_MAX_MEDIA_BYTES else DEFAULT_MAX_MEDIA_BYTES
+              ): Map<String, Any?> {
+                  val appCtx = context.applicationContext
+                  if (!initialized) ensureInitialized(appCtx)
+                  if (!stickerFile.exists()) return mapOf("ok" to false, "error" to "File sticker tidak ditemukan.")
+                  val limitBytes = maxBytes.coerceIn(DEFAULT_MAX_MEDIA_BYTES, HD_MAX_MEDIA_BYTES)
+                  val raw = stickerFile.readBytes()
+                  val isAnimated = WebpExifHelper.readChunks(raw).any { it.fourcc == "ANIM" || it.fourcc == "ANMF" }
+                  val exif = WebpExifHelper.buildWhatsAppExif(
+                      packName = packName, publisher = publisher,
+                      emojis = emojis.ifEmpty { listOf("😀") }, soundSha256 = null
+                  )
+                  val taggedWebp = WebpExifHelper.retagWebp(raw, exif, forceAnimatedForSound = false)
+                  if (taggedWebp.size > limitBytes) {
+                      return mapOf("ok" to false, "error" to "Sticker WebP (${taggedWebp.size / 1000} KB) melebihi batas ${limitBytes / 1000} KB.")
+                  }
+                  val side = LibWebP().nativeGetInfo(taggedWebp)?.getOrNull(0) ?: 512
+                  val tmpFile = File(appCtx.cacheDir, "wa_pln_${UUID.randomUUID()}.webp")
+                  try {
+                      tmpFile.writeBytes(taggedWebp)
+                      val cleanTarget = if (targetPhone.contains("@")) targetPhone.trim() else normalizePhoneDigits(targetPhone)
+                      return parseJsonMap(nativeSendPlainSticker(tmpFile.absolutePath, side, if (isAnimated) 1 else 0, cleanTarget, limitBytes))
+                  } finally {
+                      try { if (tmpFile.exists()) tmpFile.delete() } catch (_: Exception) {}
+                  }
+              }
+          }
+          '''.replace("\n          ", "\n").lstrip(), encoding="utf-8")
+
+          # 5. AudioEngine.kt: default 64k Opus, 5 MB ceiling, Kotlin PCM loudness normalization
+          ae = "android/app/src/main/kotlin/de/loicezt/stickers/audio/AudioEngine.kt"
+          replace_exact(ae, "const val DEFAULT_OPUS_KBPS = 32", "const val DEFAULT_OPUS_KBPS = 64\n    const val HD_MAX_AUDIO_BYTES = 5_000_000")
+          replace_exact(
+              ae,
+              """    fun extractAndEncodeAudio(
+                  inputFile: File,
+                  outputBaseNoExt: File,
+                  startMs: Long,
+                  endMs: Long,
+                  bitrateKbps: Int = DEFAULT_OPUS_KBPS,
+                  leadMs: Long = 0L,
+                  stereo: Boolean = false,
+                  fadeMs: Int = 0
+              ): EncodedAudioResult {""".replace("\n          ", "\n"),
+              """    fun extractAndEncodeAudio(
+                  inputFile: File,
+                  outputBaseNoExt: File,
+                  startMs: Long,
+                  endMs: Long,
+                  bitrateKbps: Int = DEFAULT_OPUS_KBPS,
+                  leadMs: Long = 0L,
+                  stereo: Boolean = false,
+                  fadeMs: Int = 0,
+                  maxAudioBytes: Int = HD_MAX_AUDIO_BYTES,
+                  normalizeVolume: Boolean = true
+              ): EncodedAudioResult {""".replace("\n          ", "\n"),
+          )
+          replace_exact(
+              ae,
+              """        val minBr = if (actualChannels == 2) 24_000 else 12_000
+                  val maxBr = if (actualChannels == 2) 64_000 else max(32_000, bitrateKbps * 1000)
+                  val plannedBitrateBps = ((0.9 * 1_000_000.0 * 8.0) / durSec).toInt().coerceIn(minBr, maxBr)""".replace("\n          ", "\n"),
+              """        val requestedBps = bitrateKbps.coerceIn(12, 96) * 1000
+                  val safeLimitBytes = maxAudioBytes.coerceIn(1_000_000, HD_MAX_AUDIO_BYTES)
+                  val minBr = if (actualChannels == 2) 24_000 else 12_000
+                  val maxBr = if (actualChannels == 2) max(64_000, requestedBps) else max(32_000, requestedBps)
+                  val plannedBitrateBps = ((0.9 * safeLimitBytes.toDouble() * 8.0) / durSec).toInt().coerceIn(minBr, maxBr)""".replace("\n          ", "\n"),
+          )
+          replace_exact(
+              ae,
+              "        val monoForWaveform = if (actualChannels == 1) {",
+              """        if (normalizeVolume && pcmInterleaved.isNotEmpty()) {
+                      var peak = 0
+                      for (s in pcmInterleaved) {
+                          val a = abs(s.toInt())
+                          if (a > peak) peak = a
+                      }
+                      if (peak in 120..27500) {
+                          val gain = min(4.0f, 27500f / peak.toFloat())
+                          for (i in pcmInterleaved.indices) {
+                              pcmInterleaved[i] = (pcmInterleaved[i] * gain).roundToInt()
+                                  .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                          }
+                      }
+                  }
+                  val monoForWaveform = if (actualChannels == 1) {""".replace("\n          ", "\n"),
+          )
+          replace_exact(
+              ae,
+              """    fun ensureCleanWhatsAppAudio(sourceAudioFile: File, outputBaseNoExt: File): File {
+                  if (sourceAudioFile.exists() && sourceAudioFile.length() in 96L..1_000_000L) {""".replace("\n          ", "\n"),
+              """    fun ensureCleanWhatsAppAudio(sourceAudioFile: File, outputBaseNoExt: File, maxAudioBytes: Long = HD_MAX_AUDIO_BYTES.toLong()): File {
+                  if (sourceAudioFile.exists() && sourceAudioFile.length() in 96L..maxAudioBytes) {""".replace("\n          ", "\n"),
+          )
+
+          # 6. StickerOptionsAnalyzer.kt: 5 MB cap + HD single-pass + imageHint + WebP aspect pad
+          sa = "android/app/src/main/kotlin/de/loicezt/stickers/video/StickerOptionsAnalyzer.kt"
+          replace_exact(sa, "    const val MAX_STICKER_BYTES = 1_000_000", "    const val MAX_STICKER_BYTES = 5_000_000")
+          replace_exact(sa, "    const val SAFE_BYTES = 900_000", "    const val SAFE_BYTES = 4_500_000")
+          replace_exact(
+              sa,
+              """        emojis: List<String> = listOf("🔊"),
+                  soundSha256: String? = null
+              ): Map<String, Any?> {""".replace("\n          ", "\n"),
+              """        emojis: List<String> = listOf("🔊"),
+                  soundSha256: String? = null,
+                  hdMode: Boolean = false,
+                  manualQuality: Int? = null,
+                  imageHint: String? = null,
+                  keepAspectTransparent: Boolean = false
+              ): Map<String, Any?> {""".replace("\n          ", "\n"),
+          )
+          replace_exact(
+              sa,
+              """            val qStart = Q_BY_SIDE[safeSide] ?: 55
+                      val qList = ArrayList<Int>()
+                      var q = qStart
+                      while (q >= Q_MIN) {
+                          qList.add(q)
+                          q -= 10
+          }
+          if (qList.last() > Q_MIN) qList.add(Q_MIN)
+                      qList.add(8)
+                      qList.add(2)""".replace("\n          ", "\n"),
+              """            val qStart = if (hdMode) (manualQuality ?: 80).coerceIn(50, 85) else (Q_BY_SIDE[safeSide] ?: 55)
+                      val qList = ArrayList<Int>()
+                      if (hdMode) {
+                          qList.add(qStart)
+                      } else {
+                          var q = qStart
+                          while (q >= Q_MIN) {
+                              qList.add(q)
+                              q -= 10
+                          }
+                          if (qList.last() > Q_MIN) qList.add(Q_MIN)
+                          qList.add(8)
+                          qList.add(2)
+                      }""".replace("\n          ", "\n"),
+          )
+          replace_exact(sa, "                val cfg = makeConfig(quality.toFloat())", "                val cfg = makeConfig(quality.toFloat(), imageHint)")
+          replace_exact(
+              sa,
+              '                val canEarlyAbort = !isLastAttempt && (fitMode == "independiente" || durSec <= capDurSec + 0.05)',
+              '                val canEarlyAbort = !hdMode && !isLastAttempt && (fitMode == "independiente" || durSec <= capDurSec + 0.05)',
+          )
+          replace_exact(
+              sa,
+              """    private fun makeConfig(quality: Float): WebPConfig = WebPConfig(
+                  lossless = false,
+                  quality = quality,
+                  method = 4,
+                  imageHint = null,""".replace("\n          ", "\n"),
+              """    private fun makeConfig(quality: Float, imageHintName: String? = null): WebPConfig = WebPConfig(
+                  lossless = false,
+                  quality = quality,
+                  method = 4,
+                  imageHint = when (imageHintName?.lowercase()) {
+                      "photo" -> WebPImageHint.PHOTO
+                      "drawing", "graph" -> WebPImageHint.GRAPH
+                      "picture" -> WebPImageHint.PICTURE
+                      else -> null
+                  },""".replace("\n          ", "\n"),
+          )
+
+          # 7. MainActivity.kt: wire new endpoints & optional HD params
+          ma = "android/app/src/main/kotlin/de/loicezt/stickers/MainActivity.kt"
+          replace_exact(
+              ma,
+              """                                    stereo = stereo,
+                                              fadeMs = fadeMs
+                                          ).toMap()""".replace("\n          ", "\n"),
+              """                                    stereo = stereo,
+                                              fadeMs = fadeMs,
+                                              maxAudioBytes = (args["maxAudioBytes"] as? Number)?.toInt() ?: AudioEngine.HD_MAX_AUDIO_BYTES,
+                                              normalizeVolume = (args["normalizeVolume"] as? Boolean) ?: true
+                                          ).toMap()""".replace("\n          ", "\n"),
+          )
+          replace_exact(
+              ma,
+              """                                    emojis = emojis,
+                                              soundSha256 = soundSha256
+                                          )""".replace("\n          ", "\n"),
+              """                                    emojis = emojis,
+                                              soundSha256 = soundSha256,
+                                              hdMode = (args["hdMode"] as? Boolean) ?: false,
+                                              manualQuality = (args["manualQuality"] as? Number)?.toInt(),
+                                              imageHint = args["imageHint"] as? String,
+                                              keepAspectTransparent = (args["keepAspectTransparent"] as? Boolean) ?: false
+                                          )""".replace("\n          ", "\n"),
+          )
+          replace_exact(
+              ma,
+              """                                    emojis = emojis,
+                                              targetPhone = targetPhone
+                                          )""".replace("\n          ", "\n"),
+              """                                    emojis = emojis,
+                                              targetPhone = targetPhone,
+                                              hdMode = (args["hdMode"] as? Boolean) ?: true,
+                                              maxBytes = (args["maxBytes"] as? Number)?.toInt()
+                                                  ?: if ((args["hdMode"] as? Boolean) != false) WaNativeClient.HD_MAX_MEDIA_BYTES else WaNativeClient.DEFAULT_MAX_MEDIA_BYTES
+                                          )""".replace("\n          ", "\n"),
+          )
+          replace_exact(
+              ma,
+              """                                    emojis = emojis,
+                                              targetPhone = targetPhone
+                                          )
+                                      }
+                                      result.success(res)
+                                  } catch (e: Throwable) {
+                                      Log.e("MainActivity", "waNativeSendPlainSticker failed", e)""".replace("\n          ", "\n"),
+              """                                    emojis = emojis,
+                                              targetPhone = targetPhone,
+                                              hdMode = (args["hdMode"] as? Boolean) ?: true,
+                                              maxBytes = (args["maxBytes"] as? Number)?.toInt()
+                                                  ?: if ((args["hdMode"] as? Boolean) != false) WaNativeClient.HD_MAX_MEDIA_BYTES else WaNativeClient.DEFAULT_MAX_MEDIA_BYTES
+                                          )
+                                      }
+                                      result.success(res)
+                                  } catch (e: Throwable) {
+                                      Log.e("MainActivity", "waNativeSendPlainSticker failed", e)""".replace("\n          ", "\n"),
+          )
+          replace_exact(
+              ma,
+              '                "waNativeLogout" -> {',
+              """                "waNativeCheckConnection" -> {
+                              scope.launch {
+                                  try {
+                                      val res = withContext(Dispatchers.IO) { WaNativeClient.checkConnection(applicationContext) }
+                                      result.success(res)
+                                  } catch (e: Throwable) {
+                                      result.error("WA_CONN_FAILED", e.message ?: e.javaClass.simpleName, null)
+                                  }
+                              }
+                          }
+
+                          "waNativeCheckRegistered" -> {
+                              val args = call.arguments as Map<*, *>
+                              val phone = (args["phone"] as? String) ?: ""
+                              scope.launch {
+                                  try {
+                                      val res = withContext(Dispatchers.IO) { WaNativeClient.checkRegistered(applicationContext, phone) }
+                                      result.success(res)
+                                  } catch (e: Throwable) {
+                                      result.error("WA_CHECK_REG_FAILED", e.message ?: e.javaClass.simpleName, null)
+                                  }
+                              }
+                          }
+
+                          "waNativeListContacts" -> {
+                              val args = call.arguments as? Map<*, *>
+                              val query = (args?.get("query") as? String) ?: ""
+                              scope.launch {
+                                  try {
+                                      val res = withContext(Dispatchers.IO) { WaNativeClient.listContacts(applicationContext, query) }
+                                      result.success(res)
+                                  } catch (e: Throwable) {
+                                      result.error("WA_CONTACTS_FAILED", e.message ?: e.javaClass.simpleName, null)
+                                  }
+                              }
+                          }
+
+                          "waNativeLogout" -> {""".replace("\n          ", "\n"),
+          )
+
+          # 8. sticker_options_model.dart
+          som = "lib/src/audio/sticker_options_model.dart"
+          replace_exact(som, "  static const int maxStickerBytes = 1000000;", "  static const int maxStickerBytes = 5000000;\n  static const int audioWarnBytes = 256000;")
+          replace_exact(som, "  static const int safeBytes = 900000;", "  static const int safeBytes = 4500000;")
+          replace_exact(som, "  static const int maxAudioBytes = 1000000;", "  static const int maxAudioBytes = 5000000;")
+          replace_exact(som, "    final maxBr = channels == 2 ? 64000 : 32000;", "    final maxBr = channels == 2 ? 64000 : 64000;")
+
+          # 9. sound_encoding_planner.dart
+          sep = "lib/src/audio/sound_encoding_planner.dart"
+          replace_exact(sep, "  static const int maxStickerBytes = 500 * 1000;", "  static const int maxStickerBytes = 5000 * 1000;")
+          replace_exact(sep, "  static const int maxFrames = 250;", "  static const int maxFrames = 600;")
+
+          # 10. overlay_encode.dart bug fix
+          replace_exact(
+              "lib/src/video/overlay_encode.dart",
+              "await _methodChannel.invokeMethod('cancel');",
+              "await _methodChannel.invokeMethod('cancelOverlay');",
+          )
+
+          # 11. audio_service.dart
+          asv = "lib/src/audio/audio_service.dart"
+          replace_exact(
+              asv,
+              "class WaNativeStatus {",
+              """class WaContactItem {
+            final String jid;
+            final String phone;
+            final String name;
+            final String? pushName;
+            const WaContactItem({required this.jid, required this.phone, required this.name, this.pushName});
+            factory WaContactItem.fromMap(Map<dynamic, dynamic> map) => WaContactItem(
+              jid: (map['jid'] as String?) ?? '',
+              phone: (map['phone'] as String?) ?? '',
+              name: (map['name'] as String?) ?? '',
+              pushName: map['pushName'] as String?,
+            );
+          }
+
+          class WaNativeStatus {""".replace("\n          ", "\n"),
+          )
+          replace_exact(
+              asv,
+              "    int bitrateKbps = 32,",
+              "    int bitrateKbps = 64,\n    int maxAudioBytes = 5000000,\n    bool normalizeVolume = true,",
+          )
+          replace_exact(
+              asv,
+              "      'fadeMs': fadeMs,",
+              "      'fadeMs': fadeMs,\n      'maxAudioBytes': maxAudioBytes,\n      'normalizeVolume': normalizeVolume,",
+          )
+          replace_exact(
+              asv,
+              """    String targetPhone = '',
+            }) async {
+              final map = await _methodChannel.invokeMethod<Map<dynamic, dynamic>>('waNativeSendSoundSticker', {
+                'stickerPath': stickerPath,
+                'audioPath': audioPath,
+                'audioDurationMs': audioDurationMs,
+                'waveform': waveform,
+                'packName': packName,
+                'publisher': publisher,
+                'emojis': emojis,
+                'targetPhone': targetPhone,
+              });""".replace("\n          ", "\n"),
+              """    String targetPhone = '',
+              bool hdMode = true,
+              int? maxBytes,
+            }) async {
+              final map = await _methodChannel.invokeMethod<Map<dynamic, dynamic>>('waNativeSendSoundSticker', {
+                'stickerPath': stickerPath,
+                'audioPath': audioPath,
+                'audioDurationMs': audioDurationMs,
+                'waveform': waveform,
+                'packName': packName,
+                'publisher': publisher,
+                'emojis': emojis,
+                'targetPhone': targetPhone,
+                'hdMode': hdMode,
+                'maxBytes': maxBytes ?? (hdMode ? 5000000 : 1000000),
+              });""".replace("\n          ", "\n"),
+          )
+          replace_exact(
+              asv,
+              """    String targetPhone = '',
+            }) async {
+              final map = await _methodChannel.invokeMethod<Map<dynamic, dynamic>>('waNativeSendPlainSticker', {
+                'stickerPath': stickerPath,
+                'packName': packName,
+                'publisher': publisher,
+                'emojis': emojis,
+                'targetPhone': targetPhone,
+              });""".replace("\n          ", "\n"),
+              """    String targetPhone = '',
+              bool hdMode = true,
+              int? maxBytes,
+            }) async {
+              final map = await _methodChannel.invokeMethod<Map<dynamic, dynamic>>('waNativeSendPlainSticker', {
+                'stickerPath': stickerPath,
+                'packName': packName,
+                'publisher': publisher,
+                'emojis': emojis,
+                'targetPhone': targetPhone,
+                'hdMode': hdMode,
+                'maxBytes': maxBytes ?? (hdMode ? 5000000 : 1000000),
+              });""".replace("\n          ", "\n"),
+          )
+          replace_exact(
+              asv,
+              "  static Future<void> waNativeLogout() async {",
+              """  static Future<WaNativeStatus> waNativeCheckConnection() async {
+              final map = await _methodChannel.invokeMethod<Map<dynamic, dynamic>>('waNativeCheckConnection');
+              if (map == null) return const WaNativeStatus();
+              return WaNativeStatus.fromMap(map);
+            }
+
+            static Future<Map<dynamic, dynamic>> waNativeCheckRegistered(String phone) async {
+              final map = await _methodChannel.invokeMethod<Map<dynamic, dynamic>>('waNativeCheckRegistered', {'phone': phone});
+              if (map == null) throw Exception('Respons kosong saat cek nomor.');
+              return map;
+            }
+
+            static Future<List<WaContactItem>> waNativeListContacts({String query = ''}) async {
+              final map = await _methodChannel.invokeMethod<Map<dynamic, dynamic>>('waNativeListContacts', {'query': query});
+              if (map == null || map['ok'] != true) {
+                throw Exception((map?['error'] as String?) ?? 'Gagal memuat daftar kontak.');
+              }
+              final raw = (map['contacts'] as List<dynamic>? ?? const []);
+              return raw.whereType<Map<dynamic, dynamic>>().map(WaContactItem.fromMap).toList();
+            }
+
+            static Future<bool> saveMediaToDownloads({
+              required String sourcePath,
+              required String fileName,
+              required String mimeType,
+            }) async {
+              final map = await _methodChannel.invokeMethod<Map<dynamic, dynamic>>('saveMediaToDownloads', {
+                'sourcePath': sourcePath,
+                'fileName': fileName,
+                'mimeType': mimeType,
+              });
+              return map?['saved'] == true;
+            }
+
+            static Future<void> waNativeLogout() async {""".replace("\n          ", "\n"),
+          )
+
+          # 12. whatsapp_sound_pack_sheet.dart: full HD + 3 target modes + confirm + backup
+          Path("lib/src/dialogs/whatsapp_sound_pack_sheet.dart").write_text(r'''import 'dart:async';
+          import 'dart:io';
+
+          import 'package:flutter/material.dart';
+          import 'package:flutter/services.dart';
+          import 'package:stickers/src/audio/audio_service.dart';
+          import 'package:stickers/src/audio/sticker_options_model.dart';
+          import 'package:stickers/src/data/sticker.dart';
+          import 'package:stickers/src/data/sticker_pack.dart';
+          import 'package:stickers/src/util.dart';
+
+          enum _TargetMode { self, manual, contact }
+
+          class WhatsAppSoundPackSheet extends StatefulWidget {
+            final StickerPack pack;
+            final Sticker? singleSticker;
+
+            const WhatsAppSoundPackSheet({
+              super.key,
+              required this.pack,
+              this.singleSticker,
+            });
+
+            @override
+          State<WhatsAppSoundPackSheet> createState() => _WhatsAppSoundPackSheetState();
+          }
+
+          class _WhatsAppSoundPackSheetState extends State<WhatsAppSoundPackSheet> {
+            final TextEditingController _phoneCtrl = TextEditingController();
+            final TextEditingController _targetPhoneCtrl = TextEditingController();
+            final TextEditingController _contactSearchCtrl = TextEditingController();
+            Timer? _pollTimer;
+
+            bool _loadingStatus = true;
+            bool _checkingConn = false;
+            bool _requestingCode = false;
+            bool _checkingReg = false;
+            bool _loadingContacts = false;
+            bool _sending = false;
+            bool _sendCompleted = false;
+            bool _includeSilent = true;
+            bool _hdMode = true;
+            bool _savingBackup = false;
+
+            _TargetMode _targetMode = _TargetMode.self;
+            List<WaContactItem> _contacts = const [];
+            WaContactItem? _selectedContact;
+            String? _manualCheckResult;
+            bool? _manualRegistered;
+            String? _manualVerifiedJid;
+
+            int _sentCount = 0;
+            int _totalToSend = 0;
+            String _stageText = '';
+            String? _backupMessage;
+
+            WaNativeStatus _status = const WaNativeStatus();
+            String? _pairingCode;
+            String? _error;
+            bool _copied = false;
+
+            bool get _isSingleMode => widget.singleSticker != null;
+
+            List<Sticker> get _soundStickers {
+              if (_isSingleMode) return [widget.singleSticker!];
+              return widget.pack.stickers
+                  .where((s) => s.hasAudio && s.audioSource != null && File(s.audioSource!).existsSync())
+                  .toList();
+            }
+
+            List<Sticker> get _allTargetStickers {
+              if (_isSingleMode) return [widget.singleSticker!];
+              if (_includeSilent) return List<Sticker>.from(widget.pack.stickers);
+              return _soundStickers;
+            }
+
+            bool get _hasMix => !_isSingleMode && _soundStickers.length < widget.pack.stickers.length;
+
+            @override
+            void initState() {
+              super.initState();
+              _initStatus();
+            }
+
+            @override
+            void dispose() {
+              _pollTimer?.cancel();
+              _phoneCtrl.dispose();
+              _targetPhoneCtrl.dispose();
+              _contactSearchCtrl.dispose();
+              super.dispose();
+            }
+
+            Future<void> _initStatus() async {
+              try {
+                final st = await AudioService.waNativeStatus();
+                if (!mounted) return;
+                setState(() {
+                  _status = st;
+                  _pairingCode = st.pairingCode?.isNotEmpty == true ? st.pairingCode : null;
+                  _loadingStatus = false;
+                });
+                if (!st.loggedIn && _pairingCode != null) _startPolling();
+              } catch (e) {
+                if (!mounted) return;
+                setState(() {
+                  _loadingStatus = false;
+                  _error = e.toString().replaceFirst('Exception: ', '');
+                });
+              }
+            }
+
+            Future<void> _checkConnection() async {
+              setState(() {
+                _checkingConn = true;
+                _error = null;
+              });
+              try {
+                final st = await AudioService.waNativeCheckConnection();
+                if (!mounted) return;
+                setState(() {
+                  _status = st;
+                  _checkingConn = false;
+                  if (st.lastError != null && st.lastError!.isNotEmpty && !st.connected) {
+                    _error = st.lastError;
+                  }
+                });
+              } catch (e) {
+                if (!mounted) return;
+                setState(() {
+                  _checkingConn = false;
+                  _error = e.toString().replaceFirst('Exception: ', '');
+                });
+              }
+            }
+
+            void _startPolling() {
+              _pollTimer?.cancel();
+              _pollTimer = Timer.periodic(const Duration(milliseconds: 1200), (_) async {
+                if (!mounted) return;
+                try {
+                  final st = await AudioService.waNativeStatus();
+                  if (!mounted) return;
+                  setState(() {
+                    _status = st;
+                    if (st.lastError != null && st.lastError!.isNotEmpty && !st.loggedIn) _error = st.lastError;
+                  });
+                  if (st.loggedIn) {
+                    _pollTimer?.cancel();
+                    _pollTimer = null;
+                    setState(() {
+                      _pairingCode = null;
+                      _error = null;
+                    });
+                  }
+                } catch (_) {}
+              });
+            }
+
+            Future<void> _requestCode() async {
+              final phone = _phoneCtrl.text.trim();
+              if (phone.isEmpty || _requestingCode) return;
+              setState(() {
+                _requestingCode = true;
+                _error = null;
+                _copied = false;
+              });
+              try {
+                final code = await AudioService.waNativePairPhone(phone);
+                if (!mounted) return;
+                if (code.isEmpty) {
+                  final st = await AudioService.waNativeStatus();
+                  if (!mounted) return;
+                  setState(() {
+                    _status = st;
+                    _requestingCode = false;
+                  });
+                  return;
+                }
+                setState(() {
+                  _pairingCode = code;
+                  _requestingCode = false;
+                });
+                _startPolling();
+              } catch (e) {
+                if (!mounted) return;
+                setState(() {
+                  _requestingCode = false;
+                  _error = e.toString().replaceFirst('Exception: ', '');
+                });
+              }
+          }
+
+          Future<void> _checkManualNumber() async {
+              final raw = _targetPhoneCtrl.text.trim();
+              if (raw.isEmpty) return;
+              setState(() {
+                _checkingReg = true;
+                _manualCheckResult = null;
+                _manualRegistered = null;
+                _manualVerifiedJid = null;
+                _error = null;
+              });
+              try {
+                final res = await AudioService.waNativeCheckRegistered(raw);
+                if (!mounted) return;
+                if (res['ok'] != true) {
+                  setState(() {
+                    _checkingReg = false;
+                    _error = (res['error'] as String?) ?? 'Gagal mengecek nomor.';
+                  });
+                  return;
+                }
+                final reg = res['registered'] == true;
+                final phoneOut = (res['phone'] as String?) ?? raw;
+                final jid = (res['jid'] as String?) ?? '';
+                setState(() {
+                  _checkingReg = false;
+                  _manualRegistered = reg;
+                  _manualVerifiedJid = reg && jid.isNotEmpty ? jid : null;
+                  _manualCheckResult = reg
+                      ? 'Terdaftar di WhatsApp (+$phoneOut)'
+                      : 'Nomor +$phoneOut tidak ditemukan di WhatsApp.';
+                });
+              } catch (e) {
+                if (!mounted) return;
+                setState(() {
+                  _checkingReg = false;
+                  _error = e.toString().replaceFirst('Exception: ', '');
+                });
+              }
+            }
+
+            Future<void> _loadContacts([String query = '']) async {
+              setState(() {
+                _loadingContacts = true;
+                _error = null;
+              });
+              try {
+                final list = await AudioService.waNativeListContacts(query: query);
+                if (!mounted) return;
+                setState(() {
+                  _contacts = list;
+                  _loadingContacts = false;
+                });
+              } catch (e) {
+                if (!mounted) return;
+                setState(() {
+                  _loadingContacts = false;
+                  _error = e.toString().replaceFirst('Exception: ', '');
+                });
+              }
+            }
+
+            String? _resolveTargetValue() {
+              switch (_targetMode) {
+                case _TargetMode.self:
+                  return '';
+                case _TargetMode.manual:
+                  if (_manualVerifiedJid != null && _manualVerifiedJid!.isNotEmpty) return _manualVerifiedJid!;
+                  final raw = _targetPhoneCtrl.text.trim();
+                  return raw.isEmpty ? null : raw;
+                case _TargetMode.contact:
+                  return _selectedContact?.jid;
+              }
+            }
+
+            String _resolveTargetLabel() {
+              switch (_targetMode) {
+                case _TargetMode.self:
+                  return _status.phone?.isNotEmpty == true ? 'Nomor Sendiri (+${_status.phone})' : 'Nomor Sendiri';
+                case _TargetMode.manual:
+                  return _targetPhoneCtrl.text.trim().isEmpty ? '(Belum diisi)' : _targetPhoneCtrl.text.trim();
+                case _TargetMode.contact:
+                  return _selectedContact == null ? '(Belum dipilih)' : '${_selectedContact!.name} (+${_selectedContact!.phone})';
+              }
+            }
+
+            Future<void> _confirmAndSend() async {
+              final targetValue = _resolveTargetValue();
+              if (targetValue == null) {
+                setState(() => _error = 'Pilih tujuan pengiriman terlebih dahulu.');
+                return;
+              }
+              final targets = _allTargetStickers;
+              if (targets.isEmpty) return;
+
+              int maxWebp = 0;
+              int maxAudio = 0;
+              int maxDurMs = 0;
+              bool hasM4a = false;
+              for (final s in targets) {
+                final wf = File(s.source);
+                if (wf.existsSync()) {
+                  final len = wf.lengthSync();
+                  if (len > maxWebp) maxWebp = len;
+                }
+                if (s.hasAudio && s.audioSource != null) {
+                  final af = File(s.audioSource!);
+                  if (af.existsSync()) {
+                    final len = af.lengthSync();
+                    if (len > maxAudio) maxAudio = len;
+                    if (af.path.toLowerCase().endsWith('.m4a')) hasM4a = true;
+                  }
+                  final d = s.audioDurationMs ?? 0;
+                  if (d > maxDurMs) maxDurMs = d;
+                }
+              }
+
+              final warnings = <String>[];
+              if (maxAudio > StickerOptionsModel.audioWarnBytes) {
+                warnings.add('Ukuran audio mencapai ${StickerOptionsModel.formatBytes(maxAudio)} (di atas 256 KB).');
+              }
+              if (hasM4a) {
+                warnings.add('Terdapat file audio .m4a (fallback); Ogg/Opus lebih disarankan.');
+              }
+
+              final confirmed = await showDialog<bool>(
+                context: context,
+                builder: (ctx) => AlertDialog(
+                  title: const Text('Konfirmasi Pengiriman'),
+                  content: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('Tujuan: ${_resolveTargetLabel()}'),
+                      Text('Jumlah stiker: ${targets.length}'),
+                      if (maxDurMs > 0) Text('Durasi audio maks: ${(maxDurMs / 1000.0).toStringAsFixed(1)} detik'),
+                      Text('WebP terbesar: ${StickerOptionsModel.formatBytes(maxWebp)}'),
+                      if (maxAudio > 0) Text('Audio terbesar: ${StickerOptionsModel.formatBytes(maxAudio)}'),
+                      Text('Mode: ${_hdMode ? "HD (batas 5 MB)" : "Aman (batas 1 MB)"}'),
+                      if (warnings.isNotEmpty) ...[
+                        const SizedBox(height: 8),
+                        for (final w in warnings)
+                          Text('Peringatan: $w', style: TextStyle(color: Theme.of(ctx).colorScheme.error, fontSize: 12)),
+                      ],
+                    ],
+                  ),
+                  actions: [
+                    TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('Batal')),
+                    FilledButton(onPressed: () => Navigator.of(ctx).pop(true), child: const Text('Kirim Sekarang')),
+                  ],
+                ),
+              );
+              if (confirmed != true) return;
+              await _startSending(targetValue, targets);
+            }
+
+            Future<void> _startSending(String targetValue, List<Sticker> targets) async {
+              setState(() {
+                _sending = true;
+                _sendCompleted = false;
+                _error = null;
+                _sentCount = 0;
+                _totalToSend = targets.length;
+                _stageText = 'Menyiapkan stiker & audio...';
+              });
+
+              try {
+                for (int i = 0; i < targets.length; i++) {
+                  if (!mounted) return;
+                  final sticker = targets[i];
+                  final hasAudio = sticker.hasAudio && sticker.audioSource != null && File(sticker.audioSource!).existsSync();
+                  setState(() {
+                    _stageText = hasAudio
+                        ? '(${i + 1}/${targets.length}) Menyuntik EXIF, mengunggah & mengirim...'
+                        : '(${i + 1}/${targets.length}) Mengunggah & mengirim stiker...';
+                  });
+                  if (hasAudio) {
+                    await AudioService.waNativeSendSoundSticker(
+                      stickerPath: sticker.source,
+                      audioPath: sticker.audioSource!,
+                      audioDurationMs: sticker.audioDurationMs ?? 3000,
+                      waveform: sticker.audioWaveform,
+                      packName: widget.pack.title,
+                      publisher: widget.pack.author,
+                      emojis: sticker.emojis.isNotEmpty ? sticker.emojis : const ['🔊'],
+                      targetPhone: targetValue,
+                      hdMode: _hdMode,
+                    );
+                  } else {
+                    await AudioService.waNativeSendPlainSticker(
+                      stickerPath: sticker.source,
+                      packName: widget.pack.title,
+                      publisher: widget.pack.author,
+                      emojis: sticker.emojis.isNotEmpty ? sticker.emojis : const ['😀'],
+                      targetPhone: targetValue,
+                      hdMode: _hdMode,
+                    );
+                  }
+                  if (!mounted) return;
+                  setState(() => _sentCount = i + 1);
+                }
+                if (!mounted) return;
+                setState(() {
+                  _sending = false;
+                  _sendCompleted = true;
+                  _stageText = 'Berhasil dikirim.';
+                });
+              } catch (e) {
+                if (!mounted) return;
+                setState(() {
+                  _sending = false;
+                  _stageText = 'Gagal mengirim.';
+                  _error = e.toString().replaceFirst('Exception: ', '');
+                });
+              }
+            }
+
+            Future<void> _saveBackup() async {
+              final targets = _allTargetStickers;
+              if (targets.isEmpty || _savingBackup) return;
+              setState(() {
+                _savingBackup = true;
+                _backupMessage = null;
+              });
+              int saved = 0;
+              try {
+                final ts = DateTime.now().millisecondsSinceEpoch;
+                for (int i = 0; i < targets.length; i++) {
+                  final s = targets[i];
+                  if (File(s.source).existsSync()) {
+                    final ok = await AudioService.saveMediaToDownloads(
+                      sourcePath: s.source,
+                      fileName: 'sticker_${ts}_${i + 1}.webp',
+                      mimeType: 'image/webp',
+                    );
+                    if (ok) saved++;
+          }
+                                            onPressed: () => _loadContacts(_contactSearchCtrl.text),
+                                ),
+                              ),
+                              onChanged: (v) => _loadContacts(v),
+                            ),
+                            const SizedBox(height: 6),
+                            if (_loadingContacts)
+                              const Padding(
+                                padding: EdgeInsets.all(12),
+                                child: Center(child: CircularProgressIndicator()),
+                              )
+                            else if (_contacts.isEmpty)
+                              const Padding(
+                                padding: EdgeInsets.all(8),
+                                child: Text('Belum ada kontak tersimpan di sesi WhatsApp ini. Gunakan Input Nomor atau kirim ulang setelah sync.'),
+                              )
+                            else
+                              ConstrainedBox(
+                                constraints: const BoxConstraints(maxHeight: 180),
+                                child: ListView.builder(
+                                  shrinkWrap: true,
+                                  itemCount: _contacts.length,
+                                  itemBuilder: (ctx, idx) {
+                                    final c = _contacts[idx];
+                                    final selected = _selectedContact?.jid == c.jid;
+                                    return ListTile(
+                                      dense: true,
+                                      selected: selected,
+                                      leading: Icon(selected ? Icons.check_circle : Icons.person_outline),
+                                      title: Text(c.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                                      subtitle: Text('+${c.phone}'),
+                                      onTap: () => setState(() => _selectedContact = c),
+                                    );
+                                  },
+                                ),
+                              ),
+                          ],
+                          const SizedBox(height: 12),
+                        ],
+                        if (_sending) ...[
+                          Text(_stageText, style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600)),
+                          const SizedBox(height: 8),
+                          LinearProgressIndicator(value: _totalToSend > 0 ? _sentCount / _totalToSend : null),
+                          const SizedBox(height: 12),
+                        ] else if (_sendCompleted) ...[
+                          Container(
+                            padding: const EdgeInsets.all(14),
+                            decoration: BoxDecoration(
+                              color: const Color(0x2625D366),
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(color: const Color(0xFF25D366)),
+                            ),
+                            child: Text(
+                              'Berhasil mengirim $_sentCount stiker ke ${_resolveTargetLabel()}. Buka WhatsApp, tes suara melewati 10 detik, lalu tambahkan ke Favorit.',
+                              style: theme.textTheme.bodySmall,
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          FilledButton.icon(
+                            style: FilledButton.styleFrom(backgroundColor: const Color(0xFF25D366), foregroundColor: const Color(0xFF0A2416)),
+                            onPressed: () => AudioService.openWhatsAppApp(),
+                            icon: const Icon(Icons.open_in_new),
+                            label: const Text('Buka WhatsApp'),
+                          ),
+                        ] else ...[
+                          FilledButton.icon(
+                            style: FilledButton.styleFrom(backgroundColor: const Color(0xFF25D366), foregroundColor: const Color(0xFF0A2416)),
+                            onPressed: _confirmAndSend,
+                            icon: const Icon(Icons.send_rounded),
+                            label: Text('Kirim ${_allTargetStickers.length} Stiker'),
+                          ),
+                        ],
+                        const SizedBox(height: 8),
+                        OutlinedButton.icon(
+                          onPressed: _savingBackup || _sending ? null : _saveBackup,
+                          icon: const Icon(Icons.download_outlined),
+                          label: Text(_savingBackup ? 'Menyimpan...' : 'Simpan Cadangan (.webp & .ogg)'),
+                        ),
+                        if (_backupMessage != null) ...[
+                          const SizedBox(height: 4),
+                          Text(_backupMessage!, style: theme.textTheme.bodySmall?.copyWith(color: const Color(0xFF25D366))),
+                        ],
+                      ] else ...[
+                        Text(
+                          'Tautkan akun WhatsApp sekali menggunakan kode 8 digit. Sesi disimpan di penyimpanan internal HP.',
+                          style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                        ),
+                        const SizedBox(height: 12),
+                        if (_pairingCode == null) ...[
+                          TextField(
+                            controller: _phoneCtrl,
+                            keyboardType: TextInputType.phone,
+                            enabled: !_requestingCode,
+                            decoration: const InputDecoration(
+                              labelText: 'Nomor WhatsApp Anda',
+                              hintText: '081234567890 atau 6281234567890',
+                              border: OutlineInputBorder(),
+                              prefixIcon: Icon(Icons.phone_android),
+                            ),
+                            onSubmitted: (_) => _requestCode(),
+                          ),
+                          const SizedBox(height: 12),
+                          FilledButton.icon(
+                            onPressed: _requestingCode ? null : _requestCode,
+                            icon: _requestingCode
+                                ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                                : const Icon(Icons.vpn_key_outlined),
+                            label: Text(_requestingCode ? 'Membuat Kode...' : 'Minta Kode Pairing 8 Digit'),
+                          ),
+                        ] else ...[
+                          Container(
+                            padding: const EdgeInsets.all(14),
+                            decoration: BoxDecoration(
+                              color: scheme.primaryContainer.withAlpha(130),
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(color: scheme.primary.withAlpha(140)),
+                            ),
+                            child: Column(
+                              children: [
+                                Text('Kode Pairing Anda', style: theme.textTheme.labelMedium),
+                                const SizedBox(height: 6),
+                                SelectableText(
+                                  _pairingCode!,
+                                  style: theme.textTheme.headlineMedium?.copyWith(
+                                    fontWeight: FontWeight.w800,
+                                    letterSpacing: 3,
+                                    fontFamily: 'monospace',
+                                  ),
+                                ),
+                                const SizedBox(height: 8),
+                                Text(
+                                  'Buka WhatsApp → Perangkat tertaut → Tautkan perangkat → Tautkan dengan nomor telepon saja → masukkan kode di atas.',
+                                  textAlign: TextAlign.center,
+                                  style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                                ),
+                                const SizedBox(height: 10),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: OutlinedButton.icon(
+                                        onPressed: () {
+                                          Clipboard.setData(ClipboardData(text: _pairingCode!.replaceAll('-', '')));
+                                          setState(() => _copied = true);
+                                        },
+                                        icon: Icon(_copied ? Icons.check : Icons.copy, size: 18),
+                                        label: Text(_copied ? 'Disalin' : 'Salin Kode'),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: FilledButton.icon(
+                                        style: FilledButton.styleFrom(backgroundColor: const Color(0xFF25D366), foregroundColor: const Color(0xFF0A2416)),
+                                        onPressed: () => AudioService.openWhatsAppApp(),
+                                        icon: const Icon(Icons.open_in_new, size: 18),
+                                        label: const Text('Buka WA'),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          TextButton(
+                            onPressed: () {
+                              _pollTimer?.cancel();
+                              setState(() {
+                                _pairingCode = null;
+                                _error = null;
+                              });
+                            },
+                            child: const Text('Ganti Nomor / Minta Kode Baru'),
+                          ),
+                        ],
+                        if (!_isSingleMode && widget.pack.stickers.length >= 3) ...[
+                          const SizedBox(height: 4),
+                          TextButton(
+                            onPressed: _addStandardSilentPack,
+                            child: const Text('Tambahkan sebagai pack biasa (tanpa suara)', textAlign: TextAlign.center),
+                          ),
+                        ],
+                      ],
+                      if (_error != null) ...[
+                        const SizedBox(height: 10),
+                        Container(
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: scheme.errorContainer,
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Text(_error!, style: theme.textTheme.bodySmall?.copyWith(color: scheme.onErrorContainer)),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              );
+            }
+          }
+          '''.replace("\n          ", "\n").lstrip(), encoding="utf-8")
+
+          print("All HD patches applied successfully.")
+          PY
+
+      - name: Rebuild libwa_native.so (Go whatsmeow)
+        env:
+          ALL_ABIS: ${{ inputs.all_abis }}
+        run: |
+          NDK_BIN="$SDK_ROOT/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          JNI_LIBS="$GITHUB_WORKSPACE/android/app/src/main/jniLibs"
+          cd android/wa-native
+          go mod tidy
+
+          build_abi() {
+            local abi="$1" goarch="$2" goarm="$3" cc="$4"
+            mkdir -p "$JNI_LIBS/$abi"
+            echo "Building $abi..."
+            if [ -n "$goarm" ]; then
+              GOOS=android GOARCH="$goarch" GOARM="$goarm" CGO_ENABLED=1 CC="$cc" \
+                CGO_LDFLAGS="-Wl,-z,max-page-size=16384" \
+                go build -buildmode=c-shared -trimpath "-ldflags=-s -w" -o "$JNI_LIBS/$abi/libwa_native.so" .
+            else
+              GOOS=android GOARCH="$goarch" CGO_ENABLED=1 CC="$cc" \
+                CGO_LDFLAGS="-Wl,-z,max-page-size=16384" \
+                go build -buildmode=c-shared -trimpath "-ldflags=-s -w" -o "$JNI_LIBS/$abi/libwa_native.so" .
+            fi
+            rm -f "$JNI_LIBS/$abi/libwa_native.h"
+          }
+
+          build_abi "arm64-v8a" "arm64" "" "$NDK_BIN/aarch64-linux-android24-clang"
+          if [ "$ALL_ABIS" = "true" ]; then
+            build_abi "armeabi-v7a" "arm" "7" "$NDK_BIN/armv7a-linux-androideabi24-clang"
+            build_abi "x86_64" "amd64" "" "$NDK_BIN/x86_64-linux-android24-clang"
+          fi
+
+      - name: Flutter pub get & gen-l10n
+        run: |
+          flutter pub get
+          flutter gen-l10n
+
+      - name: Build APK
+        env:
+          BUILD_TYPE: ${{ inputs.build_type }}
+          ALL_ABIS: ${{ inputs.all_abis }}
+        run: |
+          if [ "$BUILD_TYPE" = "release" ]; then
+            if [ "$ALL_ABIS" = "true" ]; then
+              flutter build apk --release
+            else
+              flutter build apk --release --target-platform android-arm64
+            fi
+          else
+            if [ "$ALL_ABIS" = "true" ]; then
+              flutter build apk --debug
+            else
+              flutter build apk --debug --target-platform android-arm64
+            fi
+          fi
+          ls -lh build/app/outputs/flutter-apk/
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stickers-audio-hd-apk
+          path: build/app/outputs/flutter-apk/*.apk
+          retention-days: 14
