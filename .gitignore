@@ -50,3 +50,12 @@ app.*.map.json
 
 api_keys.dart
 
+
+# Termux WhatsApp bot - private runtime data
+bot/wa-bot
+bot/bot_config.json
+bot/*.db
+bot/*.db-*
+bot/data/
+bot/session/
+bot/media_archive/
